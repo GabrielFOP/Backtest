@@ -177,6 +177,26 @@ class TokenBucket:
         self._available_tokens = self._max_bucket_capacity
         self._last_refill_timestamp_ns = self._clock()
 
+    def block(self) -> None:
+        """Enter the penalty state a server applies when the limit is exceeded.
+
+        Mirrors :meth:`FixedWindow.block`: exceeding the limit blocks the
+        client for one full ``period``, after which consumption resumes.
+        Empties the bucket and pushes the refill clock forward so
+        ``consume()`` fails and ``time_until_next_available()`` returns one
+        full period (not the usual per-token drip of ``period / tokens``).
+        """
+        self._available_tokens = 0
+        if self._tokens == 0:
+            # Never refills; there is no drip to delay, so just anchor now.
+            self._last_refill_timestamp_ns = self._clock()
+            return
+        # A token normally drips in ``period / tokens``. Delay the next one
+        # to a whole period so the penalty spans one full window.
+        self._last_refill_timestamp_ns = (
+            self._clock() + self._period_ns - self._period_ns // self._tokens
+        )
+
     def _replenish(self) -> None:
         now_ns = self._clock()
         elapsed_ns = now_ns - self._last_refill_timestamp_ns

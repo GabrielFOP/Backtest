@@ -231,6 +231,37 @@ class TokenBucketTests(unittest.TestCase):
         clock.advance(0.4)
         self.assertTrue(bucket.consume())
 
+    def test_block_penalizes_for_one_full_period(self) -> None:
+        # Mirrors FixedWindow.block: exceeding the limit blocks for one
+        # full period, after which the drip resumes.
+        clock = FakeClock()
+        bucket = self._bucket(clock)  # 5 tokens / 2 s
+
+        self.assertTrue(bucket.consume())
+        clock.advance(0.5)
+
+        bucket.block()
+        self.assertEqual(bucket.tokens_available(), 0)
+        # A single token would normally drip in 0.4 s; block delays it to a
+        # full period (2 s).
+        self.assertEqual(bucket.time_until_next_available(), 2 * _NS)
+
+        clock.advance(1.9)  # 0.1 s short of the penalty
+        self.assertFalse(bucket.consume())
+
+        clock.advance(0.1)  # penalty served, drip resumes
+        self.assertTrue(bucket.consume())
+
+    def test_block_with_zero_rate_just_empties(self) -> None:
+        clock = FakeClock()
+        bucket = self._bucket(clock, tokens=0)
+
+        bucket.block()
+        self.assertEqual(bucket.tokens_available(), 0)
+
+        clock.advance(100.0)
+        self.assertFalse(bucket.consume())
+
     def test_replenish_all(self) -> None:
         clock = FakeClock()
         bucket = self._bucket(clock)

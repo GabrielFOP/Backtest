@@ -183,6 +183,17 @@ class FixedWindowTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             window.consume(amount=-1)
 
+    def test_query_methods_reject_non_positive_amount(self) -> None:
+        clock = FakeClock()
+        window = self._window(clock)
+
+        for amount in (0, -1):
+            with self.assertRaises(ValueError):
+                window.next_available_timestamp_ns(amount=amount)
+            # Delegates to next_available_timestamp_ns, so it rejects too.
+            with self.assertRaises(ValueError):
+                window.time_until_next_available(amount=amount)
+
     def test_consume_all(self) -> None:
         clock = FakeClock()
         window = self._window(clock)
