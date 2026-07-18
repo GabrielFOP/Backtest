@@ -73,7 +73,6 @@ Rate = 5 tokens / 2 s, capacity = 5.
 from time import monotonic_ns
 from typing import ClassVar, Final, Protocol, final
 
-
 _NANOSECONDS_PER_SECOND: Final[int] = 1_000_000_000
 
 
@@ -190,9 +189,7 @@ class TokenBucket:
             self._available_tokens + whole_tokens,
             self._max_bucket_capacity,
         )
-        self._last_refill_timestamp_ns += (
-            whole_tokens * self._period_ns // self._tokens
-        )
+        self._last_refill_timestamp_ns += whole_tokens * self._period_ns // self._tokens
 
     def _has_enough_tokens(self, amount: int, /) -> bool:
         return self._available_tokens >= amount

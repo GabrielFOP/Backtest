@@ -1,0 +1,61 @@
+[project]
+name = "backtest"
+version = "0.1.0"
+description = "Foxbit raw-trade ETL and backtesting toolkit."
+requires-python = ">=3.14"
+dependencies = [
+    "duckdb",
+    "python-dotenv>=1.2.2",
+    "requests",
+]
+
+[dependency-groups]
+dev = [
+    "pytest>=8",
+    "pytest-cov>=5",
+    "ruff>=0.6",
+    "mypy>=1.11",
+    "types-requests",
+    "tox>=4",
+    "tox-uv>=1",
+]
+
+[tool.uv]
+# Application (not a distributable library): manage the environment only,
+# don't try to build/install this project as a package.
+package = false
+
+[tool.pytest.ini_options]
+# "src" is the application's source root; tests import top-level names
+# (``from events...``, ``from handlers...``) exactly as the app does at runtime.
+pythonpath = ["src"]
+testpaths = ["tests"]
+addopts = "--import-mode=importlib --cov=src --cov-report=term-missing"
+
+[tool.coverage.run]
+branch = true
+source = ["src"]
+
+[tool.coverage.report]
+show_missing = true
+skip_covered = false
+
+[tool.ruff]
+target-version = "py314"
+line-length = 88
+src = ["src", "src/handlers/handle_raw_data", "tests"]
+
+[tool.ruff.lint]
+# E/W pycodestyle, F pyflakes, I isort, B bugbear, UP pyupgrade, SIM flake8-simplify.
+select = ["E", "W", "F", "I", "B", "UP", "SIM"]
+
+[tool.mypy]
+python_version = "3.14"
+# Mirror the application's source root so top-level imports (events, handlers,
+# enumerables, ...) resolve the same way they do at runtime.
+mypy_path = "src"
+explicit_package_bases = true
+namespace_packages = true
+files = ["src", "tests"]
+warn_unused_ignores = true
+warn_redundant_casts = true

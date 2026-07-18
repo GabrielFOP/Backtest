@@ -1,30 +1,23 @@
 """Foxbit raw trade data extraction service."""
 
 import logging
+from collections.abc import Mapping
 from http import HTTPStatus
 from time import sleep
-from typing import Any, Final, Mapping, TypedDict
+from typing import Any, Final, TypedDict, cast
 
-from requests import Session, Response
+from requests import Response, Session
 
 from events.event_raw_data import EventRawData
-from tools.rate_limiter.token_bucket import TokenBucket
+from handlers.handle_raw_data.dtos.raw_foxbit_trade_data import RawFoxbitTradeData
 from tools.decorators.retry import retry
-
+from tools.rate_limiter.token_bucket import TokenBucket
 
 _LOGGER = logging.getLogger(__name__)
 
 
-class _FoxbitTrade(TypedDict):
-    id: int
-    price: str
-    volume: str
-    taker_side: str
-    created_at: str
-
-
 class _FoxbitTradesResponse(TypedDict):
-    data: list[_FoxbitTrade]
+    data: list[RawFoxbitTradeData]
 
 
 class _FoxbitTradesPayload(TypedDict):
@@ -38,20 +31,25 @@ class FoxbitExtractRawData:
     NAME: Final[str] = "foxbit"
     BASE_URL: Final[str] = "https://api.foxbit.com.br/rest/v3/"
     MAX_PAGE_SIZE: Final[int] = 200
-    _MAX_PAGES: Final[int] = 10_000
+    _MAX_PAGES: Final[int] = 1_000_000_000_000
 
     def __init__(self, *, timeout: int = 10) -> None:
         self._session = Session()
         self._timeout = timeout
+        # Foxbit limits this endpoint to 5 requests per 2 s on a sliding
+        # window and blocks the IP for 10 s when exceeded. Run below the
+        # limit (4 per 2 s) with no burst (capacity 1) so no 2-second
+        # window on the server side ever holds more than 5 requests.
         self._token_bucket = TokenBucket(
-            tokens=5,
+            tokens=4,
             period_in_seconds=2,
-            max_bucket_capacity=5,
+            max_bucket_capacity=1,
         )
 
-    def extract(self, event: EventRawData, /) -> list[_FoxbitTradesResponse]:
+    def extract(self, event: EventRawData, /) -> list[RawFoxbitTradeData]:
+        _LOGGER.debug("Extract from event: %s", event)
         url_trade_path = self._create_url_trade_path(event)
-        data: list[_FoxbitTradesResponse] = []
+        data: list[RawFoxbitTradeData] = []
 
         with self._session:
             payload: _FoxbitTradesPayload = {
@@ -62,14 +60,6 @@ class FoxbitExtractRawData:
             }
 
             for _ in range(self._MAX_PAGES):
-                if not self._token_bucket.consume():
-                    wait_seconds = (
-                        self._token_bucket.time_until_next_available()
-                        / 1_000_000_000
-                    )
-                    sleep(wait_seconds)
-                    continue
-
                 _LOGGER.debug("Requesting page %d", payload["page"])
                 response = self._handle_request(url_trade_path, payload)
 
@@ -78,7 +68,7 @@ class FoxbitExtractRawData:
                     _LOGGER.debug("Exiting function with %d records", len(data))
                     return data
 
-                data.append(json_response)
+                data.extend(json_response["data"].copy())
                 payload["page"] += 1
 
         raise RuntimeError(f"reached max pages ({self._MAX_PAGES})")
@@ -95,12 +85,10 @@ class FoxbitExtractRawData:
         payload: _FoxbitTradesPayload,
         /,
     ) -> Response:
-        params: Mapping[str, Any] = {
-            "start_time": payload["start_time"],
-            "end_time": payload["end_time"],
-            "page": payload["page"],
-            "page_size": payload["page_size"],
-        }
+        # Acquire the token here (not in ``extract``) so retried requests
+        # are throttled too instead of bypassing the rate limiter.
+        self._wait_for_token()
+        params = cast(Mapping[str, Any], payload)
         response = self._session.get(
             url_trade_path,
             params=params,
@@ -111,18 +99,23 @@ class FoxbitExtractRawData:
                 response.headers.get("Retry-After", "5")
             )
             _LOGGER.warning("Got rate limited. Retry after %s", retry_after)
+            # The server says we are over its window, so any locally
+            # accumulated tokens are stale: empty the bucket and back off.
+            self._token_bucket.consume_all()
             sleep(retry_after)
-            # TODO(HSPADIM): verificar o comportamento da exchange
-            # Se eles forem bonzinhos, vamos usar .replenish_all().
-            # Se eles forem cautelosos, vamos usar .consume_all().
-            # Assumimos que eles são bonzinhos
-            self._token_bucket.replenish_all()
 
         response.raise_for_status()
         return response
 
+    def _wait_for_token(self) -> None:
+        while not self._token_bucket.consume():
+            wait_seconds = (
+                self._token_bucket.time_until_next_available() / 1_000_000_000
+            )
+            sleep(wait_seconds)
+
     @staticmethod
-    def _parse_retry_after(value: str) -> int:
+    def _parse_retry_after(value: str, /) -> int:
         try:
             return max(1, int(float(value)))
         except ValueError:

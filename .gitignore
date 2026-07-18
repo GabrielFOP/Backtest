@@ -221,3 +221,9 @@ __marimo__/
 market_data
 !market_data/.gitkeep
 .zed
+
+# App data folders (keep the folders, ignore their contents)
+logs/*
+!logs/.gitkeep
+database/*
+!database/.gitkeep

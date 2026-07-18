@@ -5,8 +5,7 @@ A fake clock is used so time is fully controlled in nanoseconds.
 
 import unittest
 
-from src.tools.rate_limiter.token_bucket import TokenBucket
-
+from tools.rate_limiter.token_bucket import TokenBucket
 
 _NS = 1_000_000_000
 

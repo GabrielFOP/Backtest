@@ -2,7 +2,7 @@
 
 import unittest
 
-from src.tools.decorators.retry import retry
+from tools.decorators.retry import retry
 
 
 class RetryTests(unittest.TestCase):
