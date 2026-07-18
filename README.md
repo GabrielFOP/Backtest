@@ -32,11 +32,37 @@ No manual `venv`, no `pip install`, no activation needed — prefix commands wit
 
 ## Run the app
 
+The easiest way is the helper script:
+
+```bash
+./run.sh                    # defaults
+./run.sh ethbrl             # custom symbol
+./run.sh btcbrl 2026-02-01 2026-02-02 # symbol + date range
+./run.sh --help             # script usage
+./run.sh -- --help          # pass --help to main.py
+```
+
+`run.sh` auto-detects `uv` and sets `PYTHONPATH` correctly. You can also run
+through `uv` directly:
+
 ```bash
 uv run python src/main.py                              # defaults
 uv run python src/main.py ethbrl                       # custom symbol
 uv run python src/main.py btcbrl 2026-02-01 2026-02-02 # symbol + date range
 uv run python src/main.py --help                       # usage
+```
+
+### Helper script options
+
+```bash
+./run.sh --check      # ruff + mypy + pytest
+./run.sh --lint       # ruff check only
+./run.sh --format     # ruff format only
+./run.sh --typecheck  # mypy only
+./run.sh --test       # pytest only
+./run.sh --clean      # remove logs/ and database/
+./run.sh --env        # show environment variables
+./run.sh --install    # uv sync
 ```
 
 ## Checks (lint, types, tests + coverage)
