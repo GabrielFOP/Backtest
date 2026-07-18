@@ -24,13 +24,16 @@ class EventRawData:
     def __str__(self) -> str:
         cached = self._str_cache
         if cached is _CACHE_UNSET:
-            _LOGGER.debug("Caching str for '%s'", self)
             cached = json.dumps(
                 self.as_dict(),
                 ensure_ascii=False,
                 default=str,
                 separators=(",", ":"),
             )
+            # NOTE: log the computed value, never ``self``. Formatting a
+            # record that contains ``self`` calls __str__ again before the
+            # cache is stored and recurses infinitely.
+            _LOGGER.debug("Caching str '%s'", cached)
             # frozen blocks __setattr__, but the type-level slot exists, so
             # bypass the dataclass guard to lazily memoize.
             object.__setattr__(self, "_str_cache", cached)
@@ -39,10 +42,11 @@ class EventRawData:
     def as_dict(self) -> dict[str, str]:
         cached = self._dict_cache
         if cached is _CACHE_UNSET:
-            _LOGGER.debug("Caching dict for '%s'", self)
             cached = asdict(self)
             # Internal cache slots must not leak into the public dict.
             cached.pop("_str_cache", None)
             cached.pop("_dict_cache", None)
+            # Same rule as __str__: log the plain dict, never ``self``.
+            _LOGGER.debug("Caching dict %s", cached)
             object.__setattr__(self, "_dict_cache", cached)
         return cached

@@ -32,15 +32,22 @@ class FoxbitExtractRawData:
     BASE_URL: Final[str] = "https://api.foxbit.com.br/rest/v3/"
     MAX_PAGE_SIZE: Final[int] = 200
     _MAX_PAGES: Final[int] = 1_000_000_000_000
+    # Server-side fixed window for this endpoint: 5 requests per 2 s.
+    _RATE_LIMIT_WINDOW_SECONDS: Final[int] = 2
 
     def __init__(self, *, timeout: int = 10) -> None:
         self._session = Session()
         self._timeout = timeout
-        # Foxbit limits this endpoint to 5 requests per 2 s on a sliding
-        # window and blocks the IP for 10 s when exceeded. Run below the
-        # limit (4 per 2 s) with no burst (capacity 1) so no 2-second
-        # window on the server side ever holds more than 5 requests.
-        self._token_bucket = TokenBucket(
+        # Foxbit meters this endpoint with a FIXED WINDOW (5 requests per
+        # 2 s) whose phase we cannot observe. A client-side fixed window
+        # is unsafe here: 4 sends at the end of our window plus 4 at the
+        # start of the next put up to 8 inside one misaligned server
+        # window (seen in production logs: 6 sends in 1.54 s -> 429). The
+        # only guarantee that holds for EVERY phase is a sliding one:
+        # never more than 4 sends in ANY 2-second interval. Even spacing
+        # gives exactly that -- one token per 0.5 s, no burst (capacity 1)
+        # puts at most 4 requests in any server window.
+        self._rate_limiter = TokenBucket(
             tokens=4,
             period_in_seconds=2,
             max_bucket_capacity=1,
@@ -95,28 +102,37 @@ class FoxbitExtractRawData:
             timeout=self._timeout,
         )
         if response.status_code == HTTPStatus.TOO_MANY_REQUESTS:
-            retry_after = self._parse_retry_after(
-                response.headers.get("Retry-After", "5")
+            # Foxbit's penalty: exceeding the limit blocks the client
+            # until its next window begins. Its window phase is unknown,
+            # so sit out one FULL window (the worst case) -- or the
+            # server's own Retry-After hint when present -- and drop any
+            # locally accumulated token so the retry is paced afresh.
+            retry_after = self._parse_retry_after(response.headers.get("Retry-After"))
+            wait_seconds = (
+                self._RATE_LIMIT_WINDOW_SECONDS if retry_after is None else retry_after
             )
-            _LOGGER.warning("Got rate limited. Retry after %s", retry_after)
-            # The server says we are over its window, so any locally
-            # accumulated tokens are stale: empty the bucket and back off.
-            self._token_bucket.consume_all()
-            sleep(retry_after)
+            _LOGGER.warning("Got rate limited. Backing off %s s", wait_seconds)
+            self._rate_limiter.consume_all()
+            sleep(wait_seconds)
 
         response.raise_for_status()
         return response
 
     def _wait_for_token(self) -> None:
-        while not self._token_bucket.consume():
+        while not self._rate_limiter.consume():
             wait_seconds = (
-                self._token_bucket.time_until_next_available() / 1_000_000_000
+                self._rate_limiter.time_until_next_available() / 1_000_000_000
             )
             sleep(wait_seconds)
 
     @staticmethod
-    def _parse_retry_after(value: str, /) -> int:
+    def _parse_retry_after(value: str | None, /) -> int | None:
+        """Seconds from a ``Retry-After`` header, or ``None`` when absent
+        or unparseable (the rate limiter's own block then does the waiting).
+        """
+        if value is None:
+            return None
         try:
             return max(1, int(float(value)))
         except ValueError:
-            return 5
+            return None
