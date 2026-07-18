@@ -1,17 +1,23 @@
-"""Foxbit raw trade data extraction service."""
+"""Foxbit raw trade data extraction service.
+
+Transport concerns (session, retry, rate limiting, 429 backoff) live in the
+private inner class ``_FoxbitClient``. ``FoxbitExtractRawData`` only handles
+URL construction, payload creation, and pagination.
+"""
 
 import logging
-from collections.abc import Mapping
+import math
+from collections.abc import Callable, Mapping
 from http import HTTPStatus
 from time import sleep
-from typing import Any, Final, TypedDict, cast
+from typing import Any, ClassVar, Final, TypedDict
 
-from requests import Response, Session
+from requests import HTTPError, Response, Session
 
 from events.event_raw_data import EventRawData
 from handlers.handle_raw_data.dtos.raw_foxbit_trade_data import RawFoxbitTradeData
 from tools.decorators.retry import retry
-from tools.rate_limiter.token_bucket import TokenBucket
+from tools.rate_limiter.fixed_window import FixedWindow
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -28,56 +34,50 @@ class _FoxbitTradesPayload(TypedDict):
 
 
 class FoxbitExtractRawData:
-    NAME: Final[str] = "foxbit"
-    BASE_URL: Final[str] = "https://api.foxbit.com.br/rest/v3/"
-    MAX_PAGE_SIZE: Final[int] = 200
-    _MAX_PAGES: Final[int] = 1_000_000_000_000
-    # Server-side fixed window for this endpoint: 5 requests per 2 s.
-    _RATE_LIMIT_WINDOW_SECONDS: Final[int] = 2
+    __slots__: ClassVar[tuple[str, ...]] = ("_client",)
+
+    NAME: ClassVar[str] = "foxbit"
+    BASE_URL: ClassVar[str] = "https://api.foxbit.com.br/rest/v3/"
+    MAX_PAGE_SIZE: ClassVar[int] = 200
+    _MAX_PAGES: ClassVar[int] = 1_000_000_000_000
+    _RATE_LIMIT_WINDOW_SECONDS: ClassVar[int] = 2
+
+    _client: Final[_FoxbitClient]
 
     def __init__(self, *, timeout: int = 10) -> None:
-        self._session = Session()
-        self._timeout = timeout
-        # Foxbit meters this endpoint with a FIXED WINDOW (5 requests per
-        # 2 s) whose phase we cannot observe. A client-side fixed window
-        # is unsafe here: 4 sends at the end of our window plus 4 at the
-        # start of the next put up to 8 inside one misaligned server
-        # window (seen in production logs: 6 sends in 1.54 s -> 429). The
-        # only guarantee that holds for EVERY phase is a sliding one:
-        # never more than 4 sends in ANY 2-second interval. Even spacing
-        # gives exactly that -- one token per 0.5 s, no burst (capacity 1)
-        # puts at most 4 requests in any server window.
-        self._rate_limiter = TokenBucket(
-            tokens=4,
-            period_in_seconds=2,
-            max_bucket_capacity=1,
+        self._client = self._FoxbitClient(
+            timeout=timeout,
+            window_seconds=self._RATE_LIMIT_WINDOW_SECONDS,
         )
+
+    def __del__(self) -> None:
+        self._client.close()
 
     def extract(self, event: EventRawData, /) -> list[RawFoxbitTradeData]:
         _LOGGER.debug("Extract from event: %s", event)
         url_trade_path = self._create_url_trade_path(event)
+        payload = self._create_payload(event)
+
+        return self._fetch_all_pages(url_trade_path, payload)
+
+    def _fetch_all_pages(
+        self,
+        url_trade_path: str,
+        payload: _FoxbitTradesPayload,
+    ) -> list[RawFoxbitTradeData]:
         data: list[RawFoxbitTradeData] = []
 
-        with self._session:
-            payload: _FoxbitTradesPayload = {
-                "start_time": event.start_date,
-                "end_time": event.end_date,
-                "page": 1,
-                "page_size": self.MAX_PAGE_SIZE,
-            }
+        for _ in range(self._MAX_PAGES):
+            _LOGGER.debug("Requesting page %d", payload["page"])
+            response = self._client.get(url_trade_path, payload)
 
-            for _ in range(self._MAX_PAGES):
-                _LOGGER.debug("Requesting page %d", payload["page"])
-                response = self._handle_request(url_trade_path, payload)
+            json_response: _FoxbitTradesResponse = response.json()
+            if not json_response["data"]:
+                _LOGGER.debug("Exiting function with %d records", len(data))
+                return data
 
-                json_response: _FoxbitTradesResponse = response.json()
-                if not json_response["data"]:
-                    _LOGGER.debug("Exiting function with %d records", len(data))
-                    return data
-
-                data.extend(json_response["data"].copy())
-                payload["page"] += 1
-
+            data.extend(json_response["data"].copy())
+            payload["page"] += 1
         raise RuntimeError(f"reached max pages ({self._MAX_PAGES})")
 
     def _create_url_trade_path(self, event: EventRawData, /) -> str:
@@ -85,54 +85,89 @@ class FoxbitExtractRawData:
         _LOGGER.debug("Current url trade path '%s'", url_trade_path)
         return url_trade_path
 
-    @retry()
-    def _handle_request(
-        self,
-        url_trade_path: str,
-        payload: _FoxbitTradesPayload,
-        /,
-    ) -> Response:
-        # Acquire the token here (not in ``extract``) so retried requests
-        # are throttled too instead of bypassing the rate limiter.
-        self._wait_for_token()
-        params = cast(Mapping[str, Any], payload)
-        response = self._session.get(
-            url_trade_path,
-            params=params,
-            timeout=self._timeout,
+    def _create_payload(self, event: EventRawData, /) -> _FoxbitTradesPayload:
+        return {
+            "start_time": event.start_date,
+            "end_time": event.end_date,
+            "page": 1,
+            "page_size": self.MAX_PAGE_SIZE,
+        }
+
+    class _FoxbitClient:
+        __slots__: ClassVar[tuple[str, ...]] = (
+            "_session",
+            "_timeout",
+            "_rate_limiter",
+            "_window_seconds",
+            "_get",
         )
-        if response.status_code == HTTPStatus.TOO_MANY_REQUESTS:
-            # Foxbit's penalty: exceeding the limit blocks the client
-            # until its next window begins. Its window phase is unknown,
-            # so sit out one FULL window (the worst case) -- or the
-            # server's own Retry-After hint when present -- and drop any
-            # locally accumulated token so the retry is paced afresh.
+
+        _session: Final[Session]
+        _timeout: Final[int]
+        _rate_limiter: Final[FixedWindow]
+        _window_seconds: Final[int]
+        _get: Final[Callable[[str, Mapping[str, Any]], Response]]
+
+        def __init__(
+            self,
+            *,
+            timeout: int,
+            window_seconds: int,
+        ) -> None:
+            self._session = Session()
+            self._timeout = timeout
+            self._window_seconds = window_seconds
+            self._rate_limiter = FixedWindow(
+                max_requests=4,
+                period_in_seconds=window_seconds,
+            )
+            self._get = retry(
+                on_retry=self._back_off_if_rate_limited,
+            )(self._raw_get)
+
+        def close(self) -> None:
+            self._session.close()
+
+        def get(self, url: str, params: Mapping[str, Any]) -> Response:
+            return self._get(url, params)
+
+        def _raw_get(self, url: str, params: Mapping[str, Any]) -> Response:
+            self._wait_for_token()
+            response = self._session.get(
+                url,
+                params=params,
+                timeout=self._timeout,
+            )
+            response.raise_for_status()
+            return response
+
+        def _back_off_if_rate_limited(self, exc: BaseException, /) -> None:
+            """Back off before retrying, but only for a 429."""
+            if not isinstance(exc, HTTPError):
+                return
+            response = exc.response
+            if response is None or response.status_code != HTTPStatus.TOO_MANY_REQUESTS:
+                return
+
             retry_after = self._parse_retry_after(response.headers.get("Retry-After"))
-            wait_seconds = (
-                self._RATE_LIMIT_WINDOW_SECONDS if retry_after is None else retry_after
-            )
+            wait_seconds = self._window_seconds if retry_after is None else retry_after
             _LOGGER.warning("Got rate limited. Backing off %s s", wait_seconds)
-            self._rate_limiter.consume_all()
+            self._rate_limiter.block()
             sleep(wait_seconds)
 
-        response.raise_for_status()
-        return response
+        def _wait_for_token(self) -> None:
+            while not self._rate_limiter.consume():
+                wait_seconds = (
+                    self._rate_limiter.time_until_next_available() / 1_000_000_000
+                )
+                sleep(wait_seconds)
 
-    def _wait_for_token(self) -> None:
-        while not self._rate_limiter.consume():
-            wait_seconds = (
-                self._rate_limiter.time_until_next_available() / 1_000_000_000
-            )
-            sleep(wait_seconds)
-
-    @staticmethod
-    def _parse_retry_after(value: str | None, /) -> int | None:
-        """Seconds from a ``Retry-After`` header, or ``None`` when absent
-        or unparseable (the rate limiter's own block then does the waiting).
-        """
-        if value is None:
-            return None
-        try:
-            return max(1, int(float(value)))
-        except ValueError:
-            return None
+        @staticmethod
+        def _parse_retry_after(value: str | None, /) -> int | None:
+            """Seconds from a Retry-After header, or None when unparseable."""
+            if value is None:
+                return None
+            try:
+                return max(1, math.ceil(float(value)))
+            except ValueError:
+                return None

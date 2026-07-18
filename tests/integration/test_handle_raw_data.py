@@ -67,7 +67,7 @@ class HandleRawDataIntegrationTests(unittest.TestCase):
         self._handler._save_data = FoxbitSaveRawData(database_uri=self._db)
         # Stub the network at the requests.Session boundary.
         patcher = patch.object(
-            self._handler._extract_raw_data._session, "get", _fake_get
+            self._handler._extract_raw_data._client._session, "get", _fake_get
         )
         patcher.start()
         self.addCleanup(patcher.stop)
