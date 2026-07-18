@@ -30,45 +30,40 @@ Args
 """
 
 import logging
-from logging.handlers import TimedRotatingFileHandler
+import sys
 
-import settings
+from configs.configs import DATABASE_DIR, DATABASE_URI
 from events.event_raw_data import EventRawData
 from handlers.handle_raw_data import HandleRawData
+from utils.exit_code import EXIT_CODES
 from utils.get_args import get_args
+from utils.logging_config import _setup_logging
 
 
-def _setup_logging() -> None:
-    """Debug-only logging, one file per day rotated at midnight."""
-    settings.LOGS_DIR.mkdir(parents=True, exist_ok=True)
-    handler = TimedRotatingFileHandler(
-        settings.LOGS_DIR / "backtest.log",
-        when="midnight",
-        encoding="utf-8",
-        utc=True,
-    )
-    logging.basicConfig(
-        level=logging.DEBUG,
-        handlers=[handler],
-        format="%(asctime)s %(levelname)-8s %(name)s %(message)s",
-    )
-
-
-def main() -> None:
+def main() -> int:
     _setup_logging()
-    args = get_args()
+    logger = logging.getLogger(__name__)
 
-    event_raw_data = EventRawData(
-        symbol=args.symbol,
-        start_date=args.start_date,
-        end_date=args.end_date,
-    )
-    settings.DATABASE_DIR.mkdir(parents=True, exist_ok=True)
-    handle_raw_data = HandleRawData(database_uri=settings.DATABASE_URI)
-    _ = handle_raw_data.handle(event_raw_data)
+    try:
+        args = get_args()
 
-    return
+        event_raw_data = EventRawData(
+            symbol=args.symbol,
+            start_date=args.start_date,
+            end_date=args.end_date,
+        )
+        DATABASE_DIR.mkdir(parents=True, exist_ok=True)
+        handle_raw_data = HandleRawData(database_uri=DATABASE_URI)
+        _ = handle_raw_data.handle(event_raw_data)
+    except KeyboardInterrupt:
+        logger.warning("Interrupted by user (Ctrl+C)")
+        return EXIT_CODES.INTERRUPTED
+    except Exception:
+        logger.exception("Unhandled error")
+        return EXIT_CODES.ERROR
+
+    return EXIT_CODES.SUCCESS
 
 
 if __name__ == "__main__":
-    main()
+    sys.exit(main())
